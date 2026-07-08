@@ -1,0 +1,166 @@
+import torch
+from torchvision import models
+import torch.nn as nn
+
+# Load model
+model = models.resnet50(weights=None)
+
+model.fc = nn.Sequential(
+    nn.Linear(2048,512),
+    nn.ReLU(),
+    nn.Dropout(0.5),
+    nn.Linear(512,2)
+)
+
+model.load_state_dict(torch.load("wafer_detector.pth", map_location="cpu"))
+model.eval()
+
+dummy_input = torch.randn(1,3,224,224)
+
+torch.onnx.export(
+    model,
+    dummy_input,
+    "wafer_detector.onnx",
+    export_params=True,
+    opset_version=17,
+    do_constant_folding=True,
+    input_names=["input"],
+    output_names=["output"],
+    dynamic_axes={
+        "input": {0: "batch_size"},
+        "output": {0: "batch_size"}
+    }
+)
+
+print("ONNX model exported successfully!")
+from fastapi import FastAPI, UploadFile, File
+import onnxruntime as ort
+import numpy as np
+import cv2
+
+app = FastAPI()
+
+session = ort.InferenceSession(
+    "wafer_detector.onnx",
+    providers=["CPUExecutionProvider"]
+)
+
+classes = ["Healthy","Cracked"]
+
+@app.post("/predict")
+async def predict(file: UploadFile = File(...)):
+
+    image = await file.read()
+
+    image = np.frombuffer(image, np.uint8)
+
+    image = cv2.imdecode(image, cv2.IMREAD_COLOR)
+
+    image = cv2.resize(image,(224,224))
+
+    image = cv2.cvtColor(image,cv2.COLOR_BGR2RGB)
+
+    image = image.astype(np.float32)/255.0
+
+    image = np.transpose(image,(2,0,1))
+
+    image = np.expand_dims(image,0)
+
+    outputs = session.run(
+        None,
+        {"input": image}
+    )
+
+    prediction = np.argmax(outputs[0])
+
+    return {
+        "prediction": classes[prediction]
+    }
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY . .
+
+RUN pip install --no-cache-dir \
+    fastapi \
+    uvicorn \
+    onnxruntime \
+    numpy \
+    opencv-python-headless \
+    python-multipart
+
+EXPOSE 8000
+
+CMD ["uvicorn","main:app","--host","0.0.0.0","--port","8000"]
+gcloud auth login
+
+gcloud config set project YOUR_PROJECT_ID
+
+gcloud auth configure-docker
+
+docker build -t gcr.io/YOUR_PROJECT_ID/wafer-api .
+
+docker push gcr.io/YOUR_PROJECT_ID/wafer-api
+from fastapi.testclient import TestClient
+from main import app
+
+client = TestClient(app)
+
+def test_home():
+    response = client.get("/docs")
+    assert response.status_code == 200
+name: Build and Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+
+  deploy:
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install Dependencies
+      run: |
+        pip install -r requirements.txt
+        pip install pytest
+
+    - name: Run Tests
+      run: pytest
+
+    - name: Authenticate Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+    - name: Configure Docker
+      run: gcloud auth configure-docker
+
+    - name: Build Docker Image
+      run: |
+        docker build \
+        -t gcr.io/${{ secrets.PROJECT_ID }}/wafer-api .
+
+    - name: Push Docker Image
+      run: |
+        docker push \
+        gcr.io/${{ secrets.PROJECT_ID }}/wafer-api
+
+    - name: Deploy Cloud Run
+      run: |
+        gcloud run deploy wafer-api \
+        --image gcr.io/${{ secrets.PROJECT_ID }}/wafer-api \
+        --platform managed \
+        --region us-central1 \
+        --allow-unauthenticated
